@@ -1,0 +1,215 @@
+# The required check "append-only" for this repository.
+#
+# What it protects:
+# - every file under versions/ (one frozen copy of each adopted version): once merged, it never
+#   changes, moves or goes away;
+# - every line of CHANGELOG.md: lines are only ever added;
+# - SEED.md (the current text) changes only together with a new file under versions/ with the
+#   same content, and new lines in CHANGELOG.md that give that file's SHA-256;
+# - every new file under versions/ has its SHA-256 in new lines of CHANGELOG.md;
+# - a change under .github/ needs the "protocol-change" label (a signal; the gate is the owner's
+#   code-owner review);
+# - the repository holds only SEED.md, versions/*.md, CHANGELOG.md, README.md, LICENSE and .github/:
+#   any other path fails (widening this list is itself a .github/ change);
+# - SEED.md, CHANGELOG.md and every file under versions/ are regular files (no symbolic links).
+#
+# How it runs: on a pull request it runs on pull_request_target, so the workflow comes from the
+# base branch and a pull request can't change the check that judges it. It never runs code from the
+# pull request: it fetches the head commit and reads it with git only. The token is read-only, is
+# given only to the fetch step for that one command, and is never stored; the job uses no secrets. It also runs on every push to main, from main itself, so a merge on a
+# stale base, or any bypass, is caught after the fact.
+#
+# Licence: MIT (see LICENSE).
+name: append-only
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: append-only-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  append-only:
+    name: append-only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the base branch (not the pull request), or main after a push
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request's head commit (data only; nothing from it is run)
+        if: github.event_name == 'pull_request_target'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          TOKEN: ${{ github.token }}
+        run: |
+          # The read-only token is passed to this one git command only (git -c), so it is never
+          # written to .git/config; a private repository needs it, a public one doesn't.
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${auth}" \
+            fetch --no-tags --quiet origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pr/head"
+          unset auth TOKEN
+          git cat-file -e "${HEAD_SHA}^{commit}"
+
+      - name: Check that the seed's versions and changelog are append-only
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PROTOCOL_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'protocol-change') }}
+        shell: bash
+        run: |
+          # --- check begins ---
+          set -euo pipefail
+          # Inputs (environment): EVENT, BASE_SHA, HEAD_SHA, PROTOCOL_CHANGE ("true" or "false").
+          # Uses git only; nothing from the pull request is executed.
+          fail=0
+          # File names come from the pull request: escape them so a name can't start a new log line
+          # or annotation.
+          esc() { local s="$1"; s=${s//%/%25}; s=${s//$'\r'/%0D}; s=${s//$'\n'/%0A}; printf '%s' "$s"; }
+          err() { echo "::error::$*"; fail=1; }
+
+          if [ "${EVENT:-pull_request_target}" = "push" ] && [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "append-only: first push of the branch; nothing to compare"
+            exit 0
+          fi
+
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::$BASE_SHA isn't in the history: main was rewritten (a force push)"
+            exit 1
+          fi
+          if [ "${EVENT:-pull_request_target}" = "push" ] && ! git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+            echo "::error::main was rewritten: $BASE_SHA isn't an ancestor of $HEAD_SHA (a force push)"
+            exit 1
+          fi
+          mb=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          echo "base branch: $BASE_SHA  merge base: $mb  head: $HEAD_SHA"
+
+          blob_sha256() { git cat-file blob "$1:$2" | sha256sum | cut -d' ' -f1; }
+          mode_of() { git ls-tree -z "$1" -- "$2" | cut -d' ' -f1; }
+
+          # Every path the change adds or modifies must be in the fixed set, and protected files
+          # must be regular files.
+          check_new_path() {
+            local p="$1" e; e=$(esc "$p")
+            case "$p" in
+              SEED.md|CHANGELOG.md|README.md|LICENSE|.github/*) ;;
+              versions/*/*) err "$e: versions/ holds files only, no subfolders" ;;
+              versions/*.md) ;;
+              *) err "$e: not a path this repository holds (only SEED.md, versions/*.md, CHANGELOG.md, README.md, LICENSE and .github/)" ;;
+            esac
+            case "$p" in
+              SEED.md|CHANGELOG.md|versions/*)
+                [ "$(mode_of "$HEAD_SHA" "$p")" = "100644" ] || err "$e: must be a regular file (not a link or executable)" ;;
+            esac
+          }
+
+          # 1. Files deleted, moved or changed in kind; frozen versions changed at all.
+          added_versions=()
+          seed_changed=0
+          while IFS= read -r -d '' status; do
+            IFS= read -r -d '' p1
+            p2=""
+            case "$status" in R*|C*) IFS= read -r -d '' p2 ;; esac
+            case "$status" in
+              A|M|T*) check_new_path "$p1" ;;
+              C*|R*) check_new_path "$p2" ;;
+            esac
+            case "$status" in
+              A)
+                case "$p1" in
+                  versions/*) added_versions+=("$p1") ;;
+                  SEED.md) seed_changed=1 ;;
+                esac ;;
+              M)
+                case "$p1" in
+                  versions/*) err "$(esc "$p1"): a frozen version never changes (correct it with a new file under versions/ and a changelog entry)" ;;
+                  SEED.md) seed_changed=1 ;;
+                esac ;;
+              C*)
+                case "$p2" in versions/*) added_versions+=("$p2") ;; SEED.md) seed_changed=1 ;; esac ;;
+              R*|D|T*|*)
+                for p in "$p1" "$p2"; do
+                  case "$p" in
+                    versions/*|CHANGELOG.md|SEED.md) err "$(esc "$p"): change of kind '$status' isn't allowed (protected files are never removed, moved or changed in kind)" ;;
+                  esac
+                done ;;
+            esac
+          done < <(git diff -z --name-status -M "$mb" "$HEAD_SHA")
+
+          # 2. CHANGELOG.md: only added lines.
+          changelog_added=""
+          if git cat-file -e "${HEAD_SHA}:CHANGELOG.md" 2>/dev/null; then
+            numstat=$(git diff --numstat --no-renames "$mb" "$HEAD_SHA" -- CHANGELOG.md)
+            if [ -n "$numstat" ]; then
+              read -r added removed _ <<<"$numstat"
+              if [ "$added" = "-" ]; then
+                err "CHANGELOG.md: binary change; only added lines of text are allowed"
+              elif [ "$removed" != "0" ]; then
+                err "CHANGELOG.md: $removed existing line(s) changed or removed; only added lines are allowed (if the file had no final newline, appending changes its last line)"
+              fi
+              changelog_added=$(git diff --no-renames -U0 "$mb" "$HEAD_SHA" -- CHANGELOG.md | sed -n 's/^+\([^+]\)/\1/p; s/^+$//p')
+            fi
+          fi
+
+          # 3. Every new version file has its SHA-256 in the new changelog lines.
+          for v in "${added_versions[@]+"${added_versions[@]}"}"; do
+            h=$(blob_sha256 "$HEAD_SHA" "$v")
+            if ! grep -qiF "$h" <<<"$changelog_added"; then
+              err "$(esc "$v"): new version file, but no new line in CHANGELOG.md gives its sha256 ($h)"
+            else
+              echo "$(esc "$v"): sha256 $h, in the changelog"
+            fi
+          done
+
+          # 4. SEED.md changes only with a new version file of the same content.
+          if [ "$seed_changed" -eq 1 ]; then
+            s=$(blob_sha256 "$HEAD_SHA" SEED.md)
+            match=0
+            for v in "${added_versions[@]+"${added_versions[@]}"}"; do
+              [ "$(blob_sha256 "$HEAD_SHA" "$v")" = "$s" ] && match=1
+            done
+            if [ "$match" -eq 1 ]; then
+              echo "SEED.md: sha256 $s, matches a new file under versions/"
+            else
+              err "SEED.md changed (sha256 $s) without a new file under versions/ with the same content"
+            fi
+          fi
+
+          # 5. Changes under .github/ need the protocol-change label (pull requests only).
+          gh_changed=""
+          if [ "${EVENT:-pull_request_target}" != "push" ]; then
+            gh_changed=$(git diff -z --name-only --no-renames "$mb" "$HEAD_SHA" -- .github/ | while IFS= read -r -d '' f; do esc "$f"; echo; done)
+          fi
+          if [ -n "$gh_changed" ]; then
+            if [ "${PROTOCOL_CHANGE:-false}" = "true" ]; then
+              echo "::notice::this PR changes .github/ and is labelled protocol-change; the owner's code-owner review is the gate:"
+              printf '%s\n' "$gh_changed"
+            else
+              err "this PR changes .github/ (the check or repository settings) without the protocol-change label:"
+              printf '%s\n' "$gh_changed"
+            fi
+          fi
+
+          if [ "$fail" -ne 0 ]; then
+            echo "append-only: FAILED"
+            exit 1
+          fi
+          echo "append-only: passed"
+          # --- check ends ---
